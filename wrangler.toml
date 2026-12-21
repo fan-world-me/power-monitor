@@ -1,0 +1,15 @@
+name = "power-monitor"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+# Секреты задаются командой `npx wrangler secret put ...`:
+#   BOT_TOKEN, INGEST_SECRET, CHAT_ID
+# (CHAT_ID — Telegram ID через запятую, без пробелов или с ними — всё равно)
+
+[[d1_databases]]
+binding = "DB"
+database_name = "power-state"
+database_id = "YOUR_D1_DATABASE_ID"
+
+[triggers]
+crons = ["* * * * *"]   # watchdog каждую минуту

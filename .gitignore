@@ -1,0 +1,10 @@
+secrets.yaml
+.env
+.dev.vars
+.esphome/
+.wrangler/
+.pioenvs/
+.secrets/
+*.log
+compile.log
+upload.log

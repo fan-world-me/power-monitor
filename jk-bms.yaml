@@ -1,0 +1,279 @@
+# =============================================================================
+# ESP32-WROOM-32U + JK-BMS (BLE) -> Cloudflare Worker (/ingest) -> Telegram
+# Часовой пояс: Europe/Kyiv. Токен бота и секреты — только на воркере.
+#
+# Протокол: JK02_32S для BMS hw >= 11.x. Если телеметрия не идёт —
+# замените на JK02_24S (_hw < 11.x_) и перепрошейте.
+# Требуется ESPHome >= 2026.1.0 (компонент syssi/esphome-jk-bms).
+# =============================================================================
+
+esphome:
+  name: jk-bms-power
+  friendly_name: "JK BMS - свет и батарея"
+  comment: "Мониторинг света и батареи, Europe/Kyiv"
+  on_boot:
+    priority: -100  # выполняем после инициализации всех компонентов
+    then:
+      - switch.turn_on: ble_client_switch0
+      - lambda: |-
+          id(pause_started_ms) = 0;
+          id(last_response_ms) = 0;
+          ESP_LOGI("boot", "BLE-клиент включён, пауза сброшена");
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+  # Если OTA не влезает в раздел — варианты описаны в README.md
+  # (min_spiffs.csv для Arduino-framework или прошивка по UART).
+
+external_components:
+  - source: github://syssi/esphome-jk-bms@main
+    refresh: 1h
+
+# -----------------------------------------------------------------------------
+# Сеть: только Wi-Fi клиент, своей точки доступа нет
+# -----------------------------------------------------------------------------
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  min_auth_mode: WPA2
+  reboot_timeout: 5min
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+    on_begin:
+      then:
+        - switch.turn_off: ble_client_switch0
+        - logger.log: "OTA: BLE-соединение освобождено"
+
+logger:
+  level: INFO
+  logs:
+    esp32_ble_tracker: INFO
+
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: Europe/Kyiv
+    servers:
+      - 0.pool.ntp.org
+      - 1.pool.ntp.org
+      - 2.pool.ntp.org
+
+# -----------------------------------------------------------------------------
+# Счётчики для защиты: время паузы и время последнего успешного ответа воркера
+# (millis(), uint32_t — вычитание корректно переживает переполнение ~49 суток)
+# -----------------------------------------------------------------------------
+globals:
+  - id: last_response_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: pause_started_ms
+    type: uint32_t
+    initial_value: '0'
+
+http_request:
+  useragent: esphome/jk-bms-power
+
+# -----------------------------------------------------------------------------
+# BLE: BMS держит ОДНО подключение, поэтому нужен switch для его разрыва
+# -----------------------------------------------------------------------------
+esp32_ble_tracker:
+  scan_parameters:
+    active: false
+
+ble_client:
+  - mac_address: !secret bms_mac_address
+    id: bms_client
+    on_connect:
+      then:
+        - lambda: |-
+            id(pause_started_ms) = 0;
+    on_disconnect:
+      then:
+        - lambda: |-
+            // Фиксируем момент, когда соединение разорвано (в т.ч. вручную из HA)
+            if (id(pause_started_ms) == 0)
+              id(pause_started_ms) = millis();
+
+jk_bms_ble:
+  - id: bms0
+    ble_client_id: bms_client
+    protocol_version: JK02_32S   # запасной вариант: JK02_24S
+    throttle: 5s
+
+# -----------------------------------------------------------------------------
+# Сенсоры. IDs используются в JSON-запросе к воркеру.
+# capacity_remaining у JK — в А·ч, state_of_charge — в %.
+# -----------------------------------------------------------------------------
+sensor:
+  - platform: jk_bms_ble
+    jk_bms_ble_id: bms0
+    total_voltage:
+      name: "Напряжение батареи"
+      id: bms_voltage
+    current:
+      name: "Ток BMS"
+      id: bms_current
+    power:
+      name: "Мощность"
+      id: bms_power
+    state_of_charge:
+      name: "SOC"
+      id: bms_soc
+    capacity_remaining:
+      name: "Остаток ёмкости"
+      id: bms_capacity_ah
+    min_cell_voltage:
+      name: "Ячейка мин"
+      id: bms_cell_min
+    max_cell_voltage:
+      name: "Ячейка макс"
+      id: bms_cell_max
+    delta_cell_voltage:
+      name: "Разница ячеек"
+      id: bms_cell_delta
+    temperature_sensor_1:
+      name: "Температура батареи"
+      id: bms_temp_battery
+    mosfet_temperature:
+      name: "Температура MOS"
+      id: bms_temp_mos
+    charging_cycles:
+      name: "Циклы"
+      id: bms_cycles
+    cell_voltage_1:
+      name: "Ячейка 1"
+      id: bms_cell_1
+    cell_voltage_2:
+      name: "Ячейка 2"
+      id: bms_cell_2
+    cell_voltage_3:
+      name: "Ячейка 3"
+      id: bms_cell_3
+    cell_voltage_4:
+      name: "Ячейка 4"
+      id: bms_cell_4
+    cell_voltage_5:
+      name: "Ячейка 5"
+      id: bms_cell_5
+    cell_voltage_6:
+      name: "Ячейка 6"
+      id: bms_cell_6
+    cell_voltage_7:
+      name: "Ячейка 7"
+      id: bms_cell_7
+    cell_voltage_8:
+      name: "Ячейка 8"
+      id: bms_cell_8
+
+switch:
+  - platform: ble_client
+    ble_client_id: bms_client
+    name: "BLE-подключение к BMS"
+    id: ble_client_switch0
+    # Выключение этого свитча освобождает BMS для приложения JK.
+
+# -----------------------------------------------------------------------------
+# Отправка телеметрии раз в 30 с + разбор ответа воркера {"pause": true/false}
+# Поля JSON: v, a, w, soc, ah, cmin, cmax, cdelta, tb, tm, cyc, c1..c8, paused
+# Во время паузы отправляется ТОЛЬКО {"paused": true} (heartbeat).
+# -----------------------------------------------------------------------------
+script:
+  - id: send_ingest
+    then:
+      - http_request.post:
+          url: !secret ingest_url
+          timeout: 10s
+          request_headers:
+            Content-Type: application/json
+            X-Secret: !secret ingest_secret
+          capture_response: true
+          max_response_buffer_size: 512
+          json: |-
+            // ble_client_switch0 = «разрешено подключение», а не факт линка.
+            bool disconnected = !id(ble_client_switch0).state;
+            root["paused"] = disconnected;
+
+            // Не отправляем NaN/undefined — воркер получит только валидные числа.
+            auto add_finite = [&](const char *key, float value) {
+              if (std::isfinite(value)) root[key] = value;
+            };
+
+            if (!disconnected) {
+              add_finite("v",      id(bms_voltage).state);
+              add_finite("a",      id(bms_current).state);
+              add_finite("w",      id(bms_power).state);
+              add_finite("soc",    id(bms_soc).state);
+              add_finite("ah",     id(bms_capacity_ah).state);
+              add_finite("cmin",   id(bms_cell_min).state);
+              add_finite("cmax",   id(bms_cell_max).state);
+              add_finite("cdelta", id(bms_cell_delta).state);
+              add_finite("tb",     id(bms_temp_battery).state);
+              add_finite("tm",     id(bms_temp_mos).state);
+              add_finite("cyc",    id(bms_cycles).state);
+              add_finite("c1",     id(bms_cell_1).state);
+              add_finite("c2",     id(bms_cell_2).state);
+              add_finite("c3",     id(bms_cell_3).state);
+              add_finite("c4",     id(bms_cell_4).state);
+              add_finite("c5",     id(bms_cell_5).state);
+              add_finite("c6",     id(bms_cell_6).state);
+              add_finite("c7",     id(bms_cell_7).state);
+              add_finite("c8",     id(bms_cell_8).state);
+            }
+          on_response:
+            then:
+              - lambda: |-
+                  id(last_response_ms) = millis();
+                  if (response->status_code != 200) {
+                    ESP_LOGW("ingest", "Воркер ответил HTTP %d", response->status_code);
+                    return;
+                  }
+                  json::parse_json(body, [](JsonObject root) -> bool {
+                    if (!root.containsKey("pause")) return true;
+                    bool want_pause = root["pause"].as<bool>();
+                    if (want_pause && id(ble_client_switch0).state) {
+                      id(pause_started_ms) = millis();
+                      id(ble_client_switch0).turn_off();
+                      ESP_LOGI("ingest", "Воркер запросил паузу — BMS освобождена");
+                    } else if (!want_pause && !id(ble_client_switch0).state) {
+                      id(pause_started_ms) = 0;
+                      id(ble_client_switch0).turn_on();
+                      ESP_LOGI("ingest", "Воркер снял паузу — ESP снова читает BMS");
+                    }
+                    return true;
+                  });
+          on_error:
+            then:
+              - lambda: |-
+                  ESP_LOGW("ingest", "Воркер недоступен, heartbeat не доставлен");
+
+interval:
+  - interval: 30s
+    then:
+      - lambda: |-
+          // Аварийное восстановление BLE, если воркер «забыл» снять паузу
+          // или долго не отвечает.
+          uint32_t now_ms = millis();
+          bool force_on = false;
+          if (!id(ble_client_switch0).state && id(pause_started_ms) != 0 &&
+              (now_ms - id(pause_started_ms)) > 3600000UL) {
+            ESP_LOGW("safety", "Пауза длится >60 мин — восстанавливаем BLE");
+            force_on = true;
+          }
+          if (!id(ble_client_switch0).state && id(last_response_ms) != 0 &&
+              (now_ms - id(last_response_ms)) > 300000UL) {
+            ESP_LOGW("safety", "Нет ответов воркера >5 мин — восстанавливаем BLE");
+            force_on = true;
+          }
+          if (force_on) {
+            id(pause_started_ms) = 0;
+            id(ble_client_switch0).turn_on();
+          }
+      - script.execute: send_ingest
