@@ -18,6 +18,7 @@ const CAPACITY_AH = 345;          // ёмкость банки, А·ч (для �
 const MODE_HOLD_MS = 30_000;      // режим меняется, только если держится 30 с
 const WATCHDOG_MS = 120_000;      // ESP молчит > 2 мин
 const NO_RESPONSE_LIMIT_MS = 5 * 60_000; // дублируется защитой на ESP
+const STALE_MS = 2 * 60_000;     // нет телеметрии дольше — данные устарели
 const DEFAULT_PAUSE_MIN = 15;
 const MAX_PAUSE_MIN = 60;
 
@@ -109,6 +110,13 @@ function writeStateStmt(env, s) {
   ).bind(...values);
 }
 
+async function bmsIsLost(env) {
+  const row = await env.DB.prepare(
+    "SELECT kind FROM events WHERE kind IN ('bms_lost', 'bms_back') ORDER BY id DESC LIMIT 1",
+  ).first();
+  return row?.kind === 'bms_lost';
+}
+
 function emitter(env, ts, stmts, messages) {
   return (kind, text) => {
     stmts.push(
@@ -128,6 +136,25 @@ function addBatteryTimeStmt(env, date, mode, dt) {
 }
 
 // --- Telegram ---------------------------------------------------------------
+const BUTTONS = {
+  '📊 Статус': '/status',
+  '🧩 Ячейки': '/cells',
+  '📅 Сегодня': '/today',
+  '📜 События': '/events',
+  '⏸ Пауза 15 мин': '/pause',
+  '▶️ Снять паузу': '/resume',
+};
+const KEYBOARD = {
+  keyboard: [
+    ['📊 Статус'],
+    ['🧩 Ячейки', '📅 Сегодня'],
+    ['📜 События'],
+    ['⏸ Пауза 15 мин', '▶️ Снять паузу'],
+  ],
+  resize_keyboard: true,
+  is_persistent: true,
+};
+
 function chatIds(env) {
   return String(env.CHAT_ID || '').split(',').map((x) => x.trim()).filter(Boolean);
 }
@@ -148,6 +175,7 @@ async function sendTelegram(env, text, to) {
           chat_id: chatId,
           text: safeText,
           disable_web_page_preview: true,
+          reply_markup: KEYBOARD,
         }),
       });
       if (!r.ok) console.error(`Telegram ${chatId}: HTTP ${r.status} ${await r.text()}`);
@@ -197,7 +225,15 @@ function statusText(s, now) {
     lines.push('⏸ ESP всё ещё отключена от BMS (пауза истекла, ждём переподключения)');
   }
 
-  if (s.mode && s.mode_since) {
+  const stale = !!s.last_data && now - s.last_data > STALE_MS;
+  if (stale) {
+    lines.push(`⚠️ BMS не отвечает ${fmtDuration(now - s.last_data)}. Есть ли свет сейчас — неизвестно.`);
+    lines.push(`Ниже старые данные на ${kyivTime(s.last_data)}:`);
+  }
+
+  if (stale) {
+    if (s.mode) lines.push(`Режим был: ${MODE_ICON[s.mode]} ${MODE_LABEL[s.mode]}`);
+  } else if (s.mode && s.mode_since) {
     lines.push(`Режим: ${MODE_ICON[s.mode]} ${MODE_LABEL[s.mode]} — ${fmtDuration(now - s.mode_since)} (с ${kyivTime(s.mode_since)})`);
   } else {
     lines.push('Режим: нет данных');
@@ -205,7 +241,7 @@ function statusText(s, now) {
 
   lines.push(`SOC ${f(s.soc, 0)}% · ${f(s.voltage, 1)} В · ${f(s.current, 1)} А · ${f(s.power, 0)} Вт`);
   lines.push(`Остаток ёмкости: ${f(s.capacity_ah, 1)} А·ч`);
-  const est = estimate(s);
+  const est = stale ? null : estimate(s);
   if (est) lines.push(`Оценка: ~${est.time} (${est.label})`);
 
   lines.push(`Ячейки: min ${f(s.cell_min, 3)} / max ${f(s.cell_max, 3)} / Δ ${f(s.cell_delta, 3)} В`);
@@ -251,6 +287,15 @@ async function ingest(request, env, ctx) {
 
   // 2) Снимок телеметрии. Пустой heartbeat не перезаписывает давние показания.
   if (hasTelemetry) {
+    if (s.last_data && now - s.last_data > STALE_MS) {
+      // после разрыва режим подтверждаем заново
+      s.candidate = null;
+      s.candidate_since = null;
+      if (await bmsIsLost(env)) {
+        emit('bms_back', `📶 BMS снова отвечает. Данных не было с ${kyivTime(s.last_data)} — ` +
+          'если свет включали/выключали, то где-то в этом промежутке.');
+      }
+    }
     s.last_data = now;
     const pick = (key, keyBody) => {
       if (isNum(body[keyBody])) s[key] = body[keyBody];
@@ -275,6 +320,7 @@ async function ingest(request, env, ctx) {
 
   if (paused && !s.paused) s.paused_since = now;
   if (!paused) s.paused_since = null;
+  s.paused = paused ? 1 : 0;
 
   if (paused && commandPause && !wasAck) {
     // ESP реально отпустила BMS — только теперь считаем паузу начавшейся.
@@ -413,7 +459,8 @@ async function telegram(request, env) {
   // Команды и уведомления — только CHAT_ID. Остальных игнорируем молча.
   if (!chatIds(env).includes(chatId)) return ok();
 
-  const parts = msg.text.trim().split(/\s+/);
+  const text = msg.text.trim();
+  const parts = (BUTTONS[text] || text).split(/\s+/);
   const cmd = (parts[0] || '').split('@')[0].toLowerCase();
   const args = parts.slice(1);
   let reply = '';
@@ -516,6 +563,18 @@ async function watchdog(env) {
   } else if (s.last_seen && now - s.last_seen <= WATCHDOG_MS && !s.esp_online && !pauseGuard) {
     s.esp_online = 1;
     emit('esp', '📶 ESP снова на связи.');
+  }
+
+  // ESP на связи, но BMS по BLE не отдаёт данные.
+  if (!pauseGuard && s.last_data && now - s.last_data > STALE_MS &&
+      s.last_seen && now - s.last_seen <= WATCHDOG_MS && !(await bmsIsLost(env))) {
+    const recentPause = await env.DB.prepare(
+      "SELECT 1 FROM events WHERE kind = 'pause' AND ts > ? LIMIT 1",
+    ).bind(now - STALE_MS).first();
+    if (!recentPause) {
+      emit('bms_lost', `⚠️ Потеряна связь с BMS (последние данные в ${kyivTime(s.last_data)}). ` +
+        'Пока она не вернётся, уведомлений о свете не будет.');
+    }
   }
 
   // Пауза по команде истекла >5 мин назад, а ESP так и не вернулась.
