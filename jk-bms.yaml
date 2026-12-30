@@ -186,6 +186,15 @@ switch:
 # Во время паузы отправляется ТОЛЬКО {"paused": true} (heartbeat).
 # -----------------------------------------------------------------------------
 script:
+  # Переподключение по запросу воркера: выключить BLE, подождать, включить.
+  - id: ble_reconnect
+    then:
+      - switch.turn_off: ble_client_switch0
+      - delay: 5s
+      - switch.turn_on: ble_client_switch0
+      - lambda: |-
+          id(pause_started_ms) = 0;
+
   - id: send_ingest
     then:
       - http_request.post:
@@ -246,6 +255,10 @@ script:
                       id(pause_started_ms) = 0;
                       id(ble_client_switch0).turn_on();
                       ESP_LOGI("ingest", "Воркер снял паузу — ESP снова читает BMS");
+                    }
+                    if (!want_pause && root["reconnect"].as<bool>()) {
+                      ESP_LOGI("ingest", "Воркер запросил переподключение к BMS");
+                      id(ble_reconnect).execute();
                     }
                     return true;
                   });

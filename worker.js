@@ -117,13 +117,16 @@ async function bmsIsLost(env) {
   return row?.kind === 'bms_lost';
 }
 
+// Пишутся только в /events, в чат сами не приходят.
+const SILENT_KINDS = new Set(['bms_lost', 'bms_back', 'mode']);
+
 function emitter(env, ts, stmts, messages) {
   return (kind, text) => {
     stmts.push(
       env.DB.prepare('INSERT INTO events (ts, kind, text) VALUES (?, ?, ?)')
         .bind(ts, kind, text),
     );
-    messages.push(text);
+    if (!SILENT_KINDS.has(kind)) messages.push(text);
   };
 }
 
@@ -430,8 +433,14 @@ async function ingest(request, env, ctx) {
     ctx.waitUntil(Promise.all(messages.map((m) => sendTelegram(env, m))));
   }
 
+  // Разовый запрос переподключения (из /status). Забираем атомарно, чтобы не потерять.
+  const pause = (s.pause_until || 0) > Date.now();
+  const taken = await env.DB.prepare(
+    'UPDATE state SET reconnect_pending = 0 WHERE id = 1 AND reconnect_pending = 1',
+  ).run();
+
   // Ответ читает ESP: пауза активна ровно до pause_until.
-  return json({ pause: (s.pause_until || 0) > Date.now() });
+  return json({ pause, reconnect: !pause && taken.meta.changes > 0 });
 }
 
 // --- POST /tg (команды) -----------------------------------------------------
@@ -477,6 +486,15 @@ async function telegram(request, env) {
 
       case '/status':
         reply = statusText(s, now);
+        if (s.last_data && now - s.last_data > STALE_MS &&
+            !s.paused && (s.pause_until || 0) <= now) {
+          if (s.last_seen && now - s.last_seen <= WATCHDOG_MS) {
+            await env.DB.prepare('UPDATE state SET reconnect_pending = 1 WHERE id = 1').run();
+            reply += '\n\n🔄 Переподключаюсь к BMS. Нажми «Статус» ещё раз примерно через минуту.';
+          } else {
+            reply += '\n\n📴 ESP молчит, переподключить BMS сейчас не получится.';
+          }
+        }
         break;
 
       case '/events': {

@@ -52,7 +52,10 @@ CREATE TABLE IF NOT EXISTS state (
   temp_alert      INTEGER NOT NULL DEFAULT 0,
 
   -- Накопление времени по режимам (для /today)
-  time_last_ts    INTEGER
+  time_last_ts    INTEGER,
+
+  -- Запрос переподключения к BMS из /status
+  reconnect_pending INTEGER NOT NULL DEFAULT 0
 );
 
 INSERT OR IGNORE INTO state (id) VALUES (1);
