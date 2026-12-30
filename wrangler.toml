@@ -9,7 +9,7 @@ compatibility_date = "2026-01-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "power-state"
-database_id = "YOUR_D1_DATABASE_ID"
+database_id = "59a91117-e46e-4b83-ad38-696b83b13743"
 
 [triggers]
 crons = ["* * * * *"]   # watchdog каждую минуту
